@@ -1,96 +1,110 @@
 import tensorflow as tf
-import cv2
-import numpy as np
-import glob
 import os
+import numpy as np
 
-IMG_SIZE = 640
-NUM_CLASSES = 30
+from config import IMG_SIZE, NUM_CLASSES, BATCH_SIZE
+GRID_SIZE = 26 # 416 // 16
 
+def load_and_preprocess_image(path):
+    # Lecture rapide native TensorFlow
+    img = tf.io.read_file(path)
+    img = tf.image.decode_jpeg(img, channels=3)
+    img = tf.image.resize(img, [IMG_SIZE, IMG_SIZE])
+    return tf.cast(img, tf.float32) / 255.0
 
-def load_image(path):
-    img = cv2.imread(path)
-    if img is None:
-        return None
-    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    img = cv2.resize(img, (IMG_SIZE, IMG_SIZE))
-    return img / 255.0
+# Liste des 5 meilleures classes identifiées
+ELITE_CLASSES = [0, 1, 2, 3, 4]
+# On utilise directement l'ID du fichier car le nettoyage physique a été fait
+CLASS_MAPPING = {i: i for i in range(5)}
 
+def get_label_data(split):
+    # split sera "train", "val" ou "test"
+    if split == "valid": split = "val"
+    
+    img_dir = f"Data_yolov8/images/{split}"
+    lbl_dir = f"Data_yolov8/labels/{split}"
+    
+    img_paths = []
+    labels = []
+    
+    if not os.path.exists(img_dir):
+        return [], []
 
-def load_label(path):
-    boxes = []
-
-    if not os.path.exists(path):
-        return np.empty((0, 5), dtype=np.float32)
-
-    with open(path, "r") as f:
-        lines = f.readlines()
-
-    if len(lines) == 0:
-        return np.empty((0, 5), dtype=np.float32)
-
-    for line in lines:
-        parts = line.strip().split()
-        if len(parts) != 5:
-            continue
-
-        try:
-            cls, x, y, w, h = map(float, parts)
-            boxes.append([cls, x, y, w, h])
-        except:
-            continue
-
-    if len(boxes) == 0:
-        return np.empty((0, 5), dtype=np.float32)
-
-    return np.array(boxes, dtype=np.float32)
-
-
-def generator(split="train"):
-    imgs = sorted(glob.glob(f"data/{split}/images/*.*"))
-    grid_size = IMG_SIZE // 16
-
-    for img_path in imgs:
-        lbl_path = img_path.replace("images", "labels").rsplit(".", 1)[0] + ".txt"
-
-        img = load_image(img_path)
-        if img is None:
-            continue
-
-        boxes = load_label(lbl_path)
+    files = sorted([f for f in os.listdir(img_dir) if f.lower().endswith(('.jpg', '.jpeg', '.png'))])
+    
+    print(f"Loading labels for {split}...")
+    for f in files:
+        img_path = os.path.join(img_dir, f)
+        lbl_path = os.path.join(lbl_dir, os.path.splitext(f)[0] + ".txt")
         
-        # Grid encoded target: (grid, grid, 5 + NUM_CLASSES)
-        # Format: [x, y, w, h, objectness, cls0, cls1, ...]
-        target = np.zeros((grid_size, grid_size, 5 + NUM_CLASSES), dtype=np.float32)
+        target = np.zeros((GRID_SIZE, GRID_SIZE, 5 + NUM_CLASSES), dtype=np.float32)
+        
+        # On ne charge l'image que si elle a un fichier label (puisqu'on a supprimé les vides)
+        if os.path.exists(lbl_path):
+            with open(lbl_path, "r") as f_lbl:
+                has_obj = False
+                for line in f_lbl:
+                    parts = line.strip().split()
+                    if len(parts) == 5:
+                        cls, x, y, w, h = map(float, parts)
+                        cls_id = int(cls)
+                        if cls_id in CLASS_MAPPING:
+                            has_obj = True
+                            gx = int(x * GRID_SIZE)
+                            gy = int(y * GRID_SIZE)
+                            if 0 <= gx < GRID_SIZE and 0 <= gy < GRID_SIZE:
+                                tx = x * GRID_SIZE - gx
+                                ty = y * GRID_SIZE - gy
+                                target[gy, gx, 0:4] = [tx, ty, np.sqrt(w), np.sqrt(h)]
+                                target[gy, gx, 4] = 1.0 # Objectness
+                                target[gy, gx, 5 + cls_id] = 1.0
+                
+                if has_obj:
+                    img_paths.append(img_path)
+                    labels.append(target)
+        
+    return img_paths, labels
 
-        for box in boxes:
-            cls, x, y, w, h = box
-            
-            # YOLO labels are typically [class, x_center, y_center, width, height]
-            # all normalized to [0, 1]
-            grid_x = int(x * grid_size)
-            grid_y = int(y * grid_size)
+def augment(image, target):
+    # 1. Random Horizontal Flip
+    if tf.random.uniform([]) > 0.5:
+        image = tf.image.flip_left_right(image)
+        # On inverse la grille sur l'axe x (axis 1)
+        # target format: [GRID_H, GRID_W, 5+NUM_CLASSES]
+        target = tf.reverse(target, axis=[1])
+        
+        # Le tx (index 0) doit être inversé : flipped_tx = 1.0 - tx
+        tx = target[..., 0]
+        obj_mask = target[..., 4]
+        # On ne change tx que là où il y a un objet
+        new_tx = (1.0 - tx) * obj_mask
+        
+        # Reconstruction avec le nouveau tx
+        other_parts = target[..., 1:]
+        target = tf.concat([new_tx[..., tf.newaxis], other_parts], axis=-1)
+    
+    # 2. Augmentations de couleur sécurisées
+    image = tf.image.random_brightness(image, max_delta=0.1)
+    image = tf.image.random_contrast(image, lower=0.9, upper=1.1)
+    image = tf.image.random_saturation(image, lower=0.9, upper=1.1)
+    
+    return image, target
 
-            if 0 <= grid_x < grid_size and 0 <= grid_y < grid_size:
-                # We use the first 4 for [x, y, w, h]
-                target[grid_y, grid_x, 0:4] = [x, y, w, h]
-                # Index 4 is objectness
-                target[grid_y, grid_x, 4] = 1.0
-                # Index 5+ are classes (one-hot)
-                if 0 <= int(cls) < NUM_CLASSES:
-                    target[grid_y, grid_x, 5 + int(cls)] = 1.0
+def create_dataset(split="train", batch=BATCH_SIZE):
+    img_paths, labels = get_label_data(split)
+    
+    if not img_paths:
+        return tf.data.Dataset.from_tensor_slices(([], []))
 
-        yield img.astype(np.float32), target
-
-
-def create_dataset(split="train", batch=8):
-    grid_size = IMG_SIZE // 16
-    ds = tf.data.Dataset.from_generator(
-        lambda: generator(split),
-        output_signature=(
-            tf.TensorSpec((IMG_SIZE, IMG_SIZE, 3), tf.float32),
-            tf.TensorSpec((grid_size, grid_size, 5 + NUM_CLASSES), tf.float32)
-        )
-    )
-
-    return ds.shuffle(100).batch(batch).prefetch(tf.data.AUTOTUNE)
+    path_ds = tf.data.Dataset.from_tensor_slices(img_paths)
+    label_ds = tf.data.Dataset.from_tensor_slices(labels)
+    
+    image_ds = path_ds.map(load_and_preprocess_image, num_parallel_calls=tf.data.AUTOTUNE)
+    ds = tf.data.Dataset.zip((image_ds, label_ds))
+    
+    if split == "train":
+        ds = ds.shuffle(100)
+        ds = ds.map(augment, num_parallel_calls=tf.data.AUTOTUNE)
+        
+    ds = ds.batch(batch).prefetch(tf.data.AUTOTUNE)
+    return ds

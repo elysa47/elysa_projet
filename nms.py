@@ -39,10 +39,20 @@ def decode_prediction(pred, obj_threshold=0.5):
                 cls_id = np.argmax(cls_probs)
                 cls_score = cls_probs[cls_id]
                 
-                # Combine objectness and class probability
+                # Score final = probabilité objet * probabilité classe
                 final_score = obj_score * cls_score
                 
-                box = pred[y, x, 0:4] # [x, y, w, h]
-                boxes.append([cls_id, final_score, box[0], box[1], box[2], box[3]])
+                tx, ty, w_raw, h_raw = pred[y, x, 0:4]
+                
+                # Reconversion en coordonnées globales image [0, 1]
+                # x_global = (x_cellule + offset_dans_cellule) / taille_grille
+                bx = (x + tx) / grid_size
+                by = (y + ty) / grid_size
+                
+                # Power Scaling : on met au carré pour prédire plus finement les petites tailles
+                bw = w_raw ** 2
+                bh = h_raw ** 2
+                
+                boxes.append([cls_id, final_score, bx, by, bw, bh])
                 
     return boxes

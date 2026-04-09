@@ -2,9 +2,9 @@
 # config.py
 # ==========================================
 
-IMG_SIZE = 640
-NUM_CLASSES = 30
-BATCH_SIZE = 8
+IMG_SIZE = 416
+NUM_CLASSES = 5
+BATCH_SIZE = 4
 EPOCHS = 50
 LEARNING_RATE = 1e-4
 
